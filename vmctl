@@ -65,6 +65,11 @@ load_guest() {
     [ -f "$CONF" ] || die "unknown guest '$GUEST' (see: vmctl list)"
 
     PACKAGES=
+    POST_INSTALL=
+    # nocloud guests boot a vendor cloud image and are configured by a seed;
+    # autoinstall guests have no cloud image published and are installed once
+    # from official media instead. They diverge only in fetch and bake.
+    PROVISIONER=nocloud
     # shellcheck disable=SC1090
     . "$CONF"
 
@@ -102,7 +107,11 @@ cmd_list() {
         (
             load_guest "$name"
             state=missing
-            [ -f "$BASE" ] && state=fetched
+            if [ "$PROVISIONER" = autoinstall ]; then
+                [ -f "$ARCHIVE" ] && state=fetched
+            else
+                [ -f "$BASE" ] && state=fetched
+            fi
             [ -f "$GOLDEN" ] && state=baked
             [ -f "$OVERLAY" ] && state=created
             guest_pid >/dev/null 2>&1 && state=running
@@ -113,10 +122,19 @@ cmd_list() {
 
 cmd_fetch() {
     need curl
-    need xz
-    if [ -f "$BASE" ]; then
-        printf 'base image present: %s\n' "$BASE"
-        return 0
+    # Install media is used as-is; only cloud images are compressed archives
+    # that have to be unpacked into a base disk.
+    if [ "$PROVISIONER" = autoinstall ]; then
+        [ -f "$ARCHIVE" ] && [ -f "$IMAGES/$GUEST.verified" ] && {
+            printf 'install media present: %s\n' "$ARCHIVE"
+            return 0
+        }
+    else
+        need xz
+        if [ -f "$BASE" ]; then
+            printf 'base image present: %s\n' "$BASE"
+            return 0
+        fi
     fi
 
     if [ ! -f "$ARCHIVE" ]; then
@@ -132,6 +150,12 @@ cmd_fetch() {
     [ -n "$want" ] || die "no checksum for $IMAGE_FILE in $CHECKSUM_URL"
     got=$(sha256sum "$ARCHIVE" | cut -d' ' -f1)
     [ "$want" = "$got" ] || die "checksum mismatch for $IMAGE_FILE (want $want, got $got)"
+
+    if [ "$PROVISIONER" = autoinstall ]; then
+        : >"$IMAGES/$GUEST.verified"
+        printf 'install media ready: %s\n' "$ARCHIVE"
+        return 0
+    fi
 
     printf 'decompressing\n'
     xz -dc -T0 "$ARCHIVE" >"$BASE.part"
@@ -156,6 +180,7 @@ make_seed() {
     # contain it, while '/' and '+' occur in keys routinely.
     sed -e "s|@SSH_KEY@|$pubkey|g" \
         -e "s|@HOSTNAME@|$GUEST|g" \
+        -e "s|@USER@|$GUEST_USER|g" \
         -e "s|@PACKAGES@|$packages|g" \
         "$VMCTL_ROOT/cloud-init/user-data.tmpl" >"$seed_dir/user-data"
     sed -e "s|@INSTANCE_ID@|$instance_id|g" \
@@ -177,6 +202,10 @@ cmd_create() {
     # instead of the five-plus minutes a cold upstream image costs.
     backing=$GOLDEN
     if [ "${1:-}" = "--from-base" ] || [ ! -f "$GOLDEN" ]; then
+        # An autoinstall guest has no vendor image to fall back to: until it
+        # has been baked, there is simply nothing to overlay.
+        [ "$PROVISIONER" = autoinstall ] &&
+            die "$GUEST has no golden image yet; run \`vmctl bake $GUEST\` first"
         [ -f "$BASE" ] || cmd_fetch
         backing=$BASE
     fi
@@ -186,17 +215,111 @@ cmd_create() {
     # until the golden image is baked afresh. Say so rather than let the
     # change vanish silently.
     if [ "$backing" = "$GOLDEN" ]; then
-        for tmpl in "$VMCTL_ROOT"/cloud-init/*.tmpl "$CONF"; do
-            [ "$tmpl" -nt "$GOLDEN" ] || continue
+        for tmpl in "$VMCTL_ROOT"/cloud-init/*.tmpl "$VMCTL_ROOT"/autoinstall/*.tmpl \
+            "$VMCTL_ROOT"/provision/* "$CONF"; do
+            [ -e "$tmpl" ] && [ "$tmpl" -nt "$GOLDEN" ] || continue
             printf 'warning: %s changed since bake; run `vmctl bake %s` to apply it\n' \
                 "$(basename "$tmpl")" "$GUEST" >&2
         done
     fi
 
-    make_seed
+    [ "$PROVISIONER" = nocloud ] && make_seed
     rm -f "$OVERLAY"
     qemu-img create -q -f qcow2 -b "$backing" -F qcow2 "$OVERLAY" "$DISK"
     printf 'created %s (%s overlay on %s)\n' "$GUEST" "$DISK" "$(basename "$backing")"
+}
+
+wait_ssh_user() {
+    user=$1
+    timeout=${2:-300}
+    elapsed=0
+    while [ "$elapsed" -lt "$timeout" ]; do
+        # shellcheck disable=SC2086
+        ssh $(ssh_opts) -o BatchMode=yes "$user@127.0.0.1" true 2>/dev/null && return 0
+        guest_pid >/dev/null 2>&1 || die "$GUEST died; see $CONSOLE_LOG"
+        sleep 5
+        elapsed=$((elapsed + 5))
+    done
+    die "timed out waiting for ssh as $user; see $CONSOLE_LOG"
+}
+
+# Install a guest that has no cloud image, by answering its installer over the
+# serial console. Only `bake` calls this, so it runs once per release.
+run_autoinstall() {
+    need qemu-system-x86_64
+    need python3
+    [ -f "$SSH_KEY.pub" ] || die "no ssh key at $SSH_KEY.pub"
+
+    stage=$RUN/$GUEST.autoinstall
+    rm -rf "$stage"
+    mkdir -p "$stage"
+    random_password() { LC_ALL=C tr -dc 'A-Za-z0-9' </dev/urandom | dd bs=1 count=24 2>/dev/null; }
+    sed -e "s|@SSH_KEY@|$(cat "$SSH_KEY.pub")|g" \
+        -e "s|@HOSTNAME@|$GUEST|g" \
+        -e "s|@USER@|$GUEST_USER|g" \
+        -e "s|@ROOT_PASSWORD@|$(random_password)|g" \
+        -e "s|@USER_PASSWORD@|$(random_password)|g" \
+        "$VMCTL_ROOT/autoinstall/install.conf.tmpl" >"$stage/install.conf"
+
+    # Bound to the loopback only: the guest reaches it as 10.0.2.2 through
+    # QEMU's user networking, so nothing is published to the network.
+    (cd "$stage" && python3 -m http.server "$HTTP_PORT" --bind 127.0.0.1 >/dev/null 2>&1) &
+    http_pid=$!
+    trap 'kill "$http_pid" 2>/dev/null' EXIT INT TERM
+
+    rm -f "$OVERLAY"
+    qemu-img create -q -f qcow2 "$OVERLAY" "$DISK"
+
+    serial=$RUN/$GUEST.serial
+    rm -f "$serial"
+    : >"$CONSOLE_LOG"
+    # wait=on holds the machine until the driver has connected, which removes
+    # the race against the bootloader prompt's few-second timeout.
+    qemu-system-x86_64 \
+        -machine q35,accel=kvm -cpu host -m "$MEM" -smp "$CPUS" \
+        -drive file="$OVERLAY",if=none,id=root,format=qcow2 \
+        -device virtio-blk-pci,drive=root,bootindex=1 \
+        -drive file="$ARCHIVE",if=none,id=cd,media=cdrom,readonly=on \
+        -device ide-cd,drive=cd,bootindex=0 \
+        -nic user,model=virtio-net-pci,hostfwd=tcp::"$SSH_PORT"-:22 \
+        -rtc base=utc -nographic \
+        -serial unix:"$serial",server=on,wait=on \
+        >/dev/null 2>&1 </dev/null &
+    echo $! >"$PIDFILE"
+
+    while [ ! -S "$serial" ]; do sleep 0.2; done
+    # tee would report its own success, hiding a failed install, so the
+    # driver's status is recorded before the pipe swallows it.
+    rc_file=$RUN/$GUEST.autoinstall.rc
+    rm -f "$rc_file"
+    {
+        python3 "$VMCTL_ROOT/provision/autoinstall.py" \
+            --socket "$serial" \
+            --url "http://10.0.2.2:$HTTP_PORT/install.conf" 2>&1
+        echo $? >"$rc_file"
+    } | tee -a "$CONSOLE_LOG"
+    [ "$(cat "$rc_file" 2>/dev/null)" = 0 ] || die "autoinstall failed; see $CONSOLE_LOG"
+
+    kill "$http_pid" 2>/dev/null || true
+    trap - EXIT INT TERM
+    # The installer reboots into the still-attached media; stop it and come
+    # back up from disk alone.
+    cmd_down >/dev/null 2>&1 || true
+    cmd_up
+    wait_ssh_user root 300
+}
+
+run_post_install() {
+    [ -n "$POST_INSTALL" ] || return 0
+    script=$VMCTL_ROOT/$POST_INSTALL
+    [ -f "$script" ] || die "post-install script not found: $script"
+
+    printf 'running %s\n' "$POST_INSTALL"
+    # shellcheck disable=SC2086
+    ssh $(ssh_opts) -o BatchMode=yes root@127.0.0.1 \
+        "sh -s -- '$GUEST_USER' '$(cat "$SSH_KEY.pub")' '${PACKAGES:-}'" <"$script" ||
+        die "post-install failed"
+    cmd_wait
 }
 
 # Provision a cold upstream image once and keep the settled result, so that
@@ -204,13 +327,18 @@ cmd_create() {
 # command that pays for the first-boot update and its reboot.
 cmd_bake() {
     need qemu-img
-    [ -f "$BASE" ] || cmd_fetch
+    cmd_fetch
     cmd_down >/dev/null 2>&1 || true
     rm -f "$GOLDEN"
 
-    cmd_create --from-base
-    cmd_up
-    VMCTL_WAIT_TIMEOUT=${VMCTL_WAIT_TIMEOUT:-900} cmd_wait
+    if [ "$PROVISIONER" = autoinstall ]; then
+        run_autoinstall
+    else
+        cmd_create --from-base
+        cmd_up
+        VMCTL_WAIT_TIMEOUT=${VMCTL_WAIT_TIMEOUT:-900} cmd_wait
+    fi
+    run_post_install
     cmd_down
 
     printf 'baking golden image (flattening overlay)\n'
@@ -238,10 +366,15 @@ cmd_up() {
         -machine q35,accel=kvm -cpu host -m "$MEM" -smp "$CPUS" \
         -drive file="$OVERLAY",if=none,id=root,format=qcow2,discard=unmap \
         -device virtio-blk-pci,drive=root,bootindex=0 \
-        -drive file="$SEED",if=none,id=seed,format=raw,readonly=on \
-        -device virtio-blk-pci,drive=seed,bootindex=1 \
         -nic user,model=virtio-net-pci,hostfwd=tcp::"$SSH_PORT"-:22 \
         -rtc base=utc
+    # Autoinstall guests carry their configuration in the installed system;
+    # only cloud images need a seed volume presented at every boot.
+    if [ "$PROVISIONER" = nocloud ]; then
+        set -- "$@" \
+            -drive file="$SEED",if=none,id=seed,format=raw,readonly=on \
+            -device virtio-blk-pci,drive=seed,bootindex=1
+    fi
 
     if [ -n "$foreground" ]; then
         printf 'booting %s in foreground (Ctrl-A X to quit)\n' "$GUEST"
@@ -338,10 +471,12 @@ cmd_down() {
 
     # The unprivileged guest user cannot halt the machine on its own, and a
     # terminated guest leaves a dirty filesystem behind -- which `bake` would
-    # then freeze into the golden image.
+    # then freeze into the golden image. Escalation differs per guest: doas is
+    # OpenBSD's base-system path, sudo the one FreeBSD installs.
     # shellcheck disable=SC2086
     ssh $(ssh_opts) -o BatchMode=yes "$GUEST_USER@127.0.0.1" \
-        'sudo -n shutdown -p now || shutdown -p now' >/dev/null 2>&1 || true
+        'doas -n shutdown -p now || sudo -n shutdown -p now || shutdown -p now' \
+        >/dev/null 2>&1 || true
 
     waited=0
     while [ "$waited" -lt 30 ]; do
@@ -374,7 +509,8 @@ cmd_rebuild() {
 
 cmd_purge() {
     cmd_destroy
-    rm -f "$GOLDEN" "$BASE" "$ARCHIVE" "$IMAGES/$GUEST.CHECKSUM.SHA256"
+    rm -f "$GOLDEN" "$BASE" "$ARCHIVE" "$IMAGES/$GUEST.CHECKSUM.SHA256" \
+        "$IMAGES/$GUEST.verified"
     printf 'purged %s (golden, base and download removed)\n' "$GUEST"
 }
 

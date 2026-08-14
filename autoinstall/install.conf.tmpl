@@ -1,0 +1,33 @@
+# OpenBSD autoinstall(8) response file. @PLACEHOLDERS@ are substituted by
+# vmctl at bake time.
+#
+# Questions the installer asks but this file does not answer take their
+# default, so only the answers that must differ appear here. Note that there
+# is no working question for a *user's* ssh key -- a line for it is accepted
+# and silently ignored -- so only root gets a key here and the guest user is
+# set up afterwards by provision/openbsd-post.sh.
+System hostname = @HOSTNAME@
+Password for root = @ROOT_PASSWORD@
+Allow root ssh login = prohibit-password
+Public ssh key for root account = @SSH_KEY@
+
+Setup a user = @USER@
+Full name for user = @USER@
+Password for user = @USER_PASSWORD@
+
+Which disk is the root disk = sd0
+Use (W)hole disk MBR, whole disk (G)PT or (E)dit = whole
+Use (A)uto layout, (E)dit auto layout, or create (C)ustom layout = auto
+
+# Sets come from the install media already attached, so nothing is fetched
+# over the network. X and games are dead weight for a build guest.
+Location of sets = cd0
+Set name(s) = -game* -x*
+Directory does not contain SHA256.sig. Continue without verification = yes
+
+# Without this the installed system talks to VGA, leaving `vmctl console`
+# blind for every subsequent boot.
+Change the default console to com0 = yes
+Which speed should com0 use = 115200
+
+What timezone are you in = UTC

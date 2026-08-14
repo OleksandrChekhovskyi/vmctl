@@ -17,7 +17,7 @@ hostname: @HOSTNAME@
 # No root entry: FreeBSD ships PermitRootLogin no, and nuageinit does not edit
 # sshd_config, so a root key would be dead weight. Privilege comes from sudo.
 users:
-  - name: build
+  - name: @USER@
     groups: wheel
     shell: /bin/sh
     sudo: "ALL=(ALL) NOPASSWD:ALL"
@@ -29,7 +29,7 @@ packages: [@PACKAGES@]
 # Ordered last, so the marker means "the whole seed was applied", not merely
 # "sshd is up" -- package installation is still running when ssh first answers.
 runcmd:
-  - pw unlock build
+  - pw unlock @USER@
   # Quieten interactive `vmctl ssh`. The FreeBSD greeting has two independent
   # sources: login(1) prints the motd unless ~/.hushlogin exists, and the skel
   # dotfiles run fortune(6) on every shell start. Silencing only the first
@@ -37,9 +37,9 @@ runcmd:
   #
   # sed uses -i.bak rather than BSD sed's -i '' so that these stay free of
   # quoting, which nuageinit's runcmd handling need not preserve.
-  - touch /home/build/.hushlogin
-  - chown build:build /home/build/.hushlogin
-  - sed -i.bak /fortune/d /home/build/.profile
-  - sed -i.bak /fortune/d /home/build/.login
-  - rm -f /home/build/.profile.bak /home/build/.login.bak
+  - touch /home/@USER@/.hushlogin
+  - chown @USER@:@USER@ /home/@USER@/.hushlogin
+  - sed -i.bak /fortune/d /home/@USER@/.profile
+  - sed -i.bak /fortune/d /home/@USER@/.login
+  - rm -f /home/@USER@/.profile.bak /home/@USER@/.login.bak
   - touch /var/db/vmctl-ready
