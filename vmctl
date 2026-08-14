@@ -1,0 +1,388 @@
+#!/bin/sh
+# vmctl - disposable QEMU guests for cross-platform testing.
+#
+# Guests are defined by a file in guests/ and built from an official upstream
+# cloud image plus a cloud-init seed, so any guest can be thrown away and
+# reproduced from scratch. Nothing is installed into the guest by hand.
+#
+# The base image (downloaded, verified, decompressed) is cached and treated as
+# read-only; each guest runs on a qcow2 overlay above it. Rebuilding a guest
+# discards the overlay and takes seconds, because the expensive artifact stays.
+set -eu
+
+VMCTL_ROOT=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+IMAGES=${VMCTL_IMAGES:-$VMCTL_ROOT/images}
+RUN=${VMCTL_RUN:-$VMCTL_ROOT/run}
+SSH_KEY=${VMCTL_SSH_KEY:-$HOME/.ssh/vmctl_ed25519}
+
+usage() {
+    cat >&2 <<'EOF'
+usage: vmctl <command> [guest] [args...]
+
+  list                     guests and their image state
+  fetch    <guest>         download + verify + decompress the base image
+  bake     <guest>         provision once and keep the result as the golden
+                           image (slow: pays the guest's first-boot update)
+  create   <guest>         fresh overlay + cloud-init seed from the golden
+                           image, or from the base if nothing is baked
+  up       <guest> [-f]    boot (-f: foreground console instead of daemon)
+  wait     <guest>         block until ssh answers and cloud-init has finished
+  ssh      <guest> [cmd]   ssh in, or run a command
+  sync     <guest> <dir> [dest]
+                           rsync a host directory into the guest
+  clone    <guest> <url> [dest]
+                           git clone inside the guest (pristine checkout)
+  console  <guest>         tail the serial console log
+  status   <guest>         running state, ssh port, image paths
+  down     <guest>         graceful shutdown, then terminate
+  destroy  <guest>         down + discard overlay and seed (keeps base image)
+  rebuild  <guest>         destroy + create + up + wait
+  purge    <guest>         destroy + delete the base image and download
+
+Bootstrapping is implicit: `up` creates the overlay if missing, and `create`
+fetches the base image if missing. `vmctl up freebsd-14.4` on a clean checkout
+is enough to get a booted, provisioned guest.
+EOF
+    exit 2
+}
+
+die() {
+    printf 'vmctl: %s\n' "$*" >&2
+    exit 1
+}
+
+need() {
+    command -v "$1" >/dev/null 2>&1 || die "'$1' is required but not installed"
+}
+
+# Guest state lives in predictable per-guest paths so that a partially created
+# guest can always be cleaned up by name, with no bookkeeping file to fall out
+# of sync with reality.
+load_guest() {
+    [ $# -ge 1 ] && [ -n "${1:-}" ] || usage
+    GUEST=$1
+    CONF=$VMCTL_ROOT/guests/$GUEST.conf
+    [ -f "$CONF" ] || die "unknown guest '$GUEST' (see: vmctl list)"
+
+    PACKAGES=
+    # shellcheck disable=SC1090
+    . "$CONF"
+
+    ARCHIVE=$IMAGES/$IMAGE_FILE
+    BASE=$IMAGES/$GUEST.base.qcow2
+    GOLDEN=$IMAGES/$GUEST.golden.qcow2
+    OVERLAY=$IMAGES/$GUEST.qcow2
+    SEED=$IMAGES/$GUEST.seed.iso
+    PIDFILE=$RUN/$GUEST.pid
+    CONSOLE_LOG=$RUN/$GUEST.console.log
+    mkdir -p "$IMAGES" "$RUN"
+}
+
+guest_pid() {
+    [ -f "$PIDFILE" ] || return 1
+    pid=$(cat "$PIDFILE" 2>/dev/null) || return 1
+    [ -n "$pid" ] || return 1
+    # A stale pidfile outliving its qemu must not make `up` refuse to boot.
+    kill -0 "$pid" 2>/dev/null || return 1
+    printf '%s\n' "$pid"
+}
+
+ssh_opts() {
+    # Guests are disposable and reuse host ports, so host keys legitimately
+    # change; recording them would turn every rebuild into a scary warning.
+    printf '%s' "-i $SSH_KEY -p $SSH_PORT \
+-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+-o LogLevel=ERROR -o ConnectTimeout=5"
+}
+
+cmd_list() {
+    for conf in "$VMCTL_ROOT"/guests/*.conf; do
+        [ -f "$conf" ] || continue
+        name=$(basename "$conf" .conf)
+        (
+            load_guest "$name"
+            state=missing
+            [ -f "$BASE" ] && state=fetched
+            [ -f "$GOLDEN" ] && state=baked
+            [ -f "$OVERLAY" ] && state=created
+            guest_pid >/dev/null 2>&1 && state=running
+            printf '%-16s %-8s ssh://127.0.0.1:%s\n' "$name" "$state" "$SSH_PORT"
+        )
+    done
+}
+
+cmd_fetch() {
+    need curl
+    need xz
+    if [ -f "$BASE" ]; then
+        printf 'base image present: %s\n' "$BASE"
+        return 0
+    fi
+
+    if [ ! -f "$ARCHIVE" ]; then
+        printf 'downloading %s\n' "$IMAGE_FILE"
+        curl -fSL --progress-bar -o "$ARCHIVE.part" "$IMAGE_URL"
+        mv "$ARCHIVE.part" "$ARCHIVE"
+    fi
+
+    printf 'verifying checksum\n'
+    checksums=$IMAGES/$GUEST.CHECKSUM.SHA256
+    curl -fsSL -o "$checksums" "$CHECKSUM_URL"
+    want=$(sed -n "s/^SHA256 (${IMAGE_FILE}) = //p" "$checksums")
+    [ -n "$want" ] || die "no checksum for $IMAGE_FILE in $CHECKSUM_URL"
+    got=$(sha256sum "$ARCHIVE" | cut -d' ' -f1)
+    [ "$want" = "$got" ] || die "checksum mismatch for $IMAGE_FILE (want $want, got $got)"
+
+    printf 'decompressing\n'
+    xz -dc -T0 "$ARCHIVE" >"$BASE.part"
+    mv "$BASE.part" "$BASE"
+    printf 'base image ready: %s\n' "$BASE"
+}
+
+make_seed() {
+    need genisoimage
+    [ -f "$SSH_KEY.pub" ] || die "no ssh key at $SSH_KEY.pub (ssh-keygen -t ed25519 -f $SSH_KEY)"
+
+    pubkey=$(cat "$SSH_KEY.pub")
+    # A fresh instance-id is what makes cloud-init treat this as a new machine
+    # and re-run provisioning rather than restoring its cached state.
+    instance_id=$GUEST-$(date +%s)
+    packages=$(printf '%s' "${PACKAGES:-}" | tr -s ' ' ',' | sed 's/,$//;s/^,//')
+
+    seed_dir=$RUN/$GUEST.seed
+    rm -rf "$seed_dir"
+    mkdir -p "$seed_dir"
+    # '|' is safe as a delimiter here: base64 keys and package names cannot
+    # contain it, while '/' and '+' occur in keys routinely.
+    sed -e "s|@SSH_KEY@|$pubkey|g" \
+        -e "s|@HOSTNAME@|$GUEST|g" \
+        -e "s|@PACKAGES@|$packages|g" \
+        "$VMCTL_ROOT/cloud-init/user-data.tmpl" >"$seed_dir/user-data"
+    sed -e "s|@INSTANCE_ID@|$instance_id|g" \
+        -e "s|@HOSTNAME@|$GUEST|g" \
+        "$VMCTL_ROOT/cloud-init/meta-data.tmpl" >"$seed_dir/meta-data"
+
+    # The volume label is load-bearing: NoCloud finds its datasource by
+    # looking for a filesystem labelled exactly 'cidata'.
+    genisoimage -quiet -output "$SEED" -volid cidata -joliet -rock \
+        "$seed_dir/user-data" "$seed_dir/meta-data"
+}
+
+cmd_create() {
+    need qemu-img
+    guest_pid >/dev/null 2>&1 && die "$GUEST is running (vmctl down $GUEST)"
+
+    # Prefer the baked image: it already carries the seed's users, packages and
+    # the first-boot update, so a guest built on it is usable in one boot
+    # instead of the five-plus minutes a cold upstream image costs.
+    backing=$GOLDEN
+    if [ "${1:-}" = "--from-base" ] || [ ! -f "$GOLDEN" ]; then
+        [ -f "$BASE" ] || cmd_fetch
+        backing=$BASE
+    fi
+
+    make_seed
+    rm -f "$OVERLAY"
+    qemu-img create -q -f qcow2 -b "$backing" -F qcow2 "$OVERLAY" "$DISK"
+    printf 'created %s (%s overlay on %s)\n' "$GUEST" "$DISK" "$(basename "$backing")"
+}
+
+# Provision a cold upstream image once and keep the settled result, so that
+# every later create/rebuild is a fast overlay on top of it. This is the only
+# command that pays for the first-boot update and its reboot.
+cmd_bake() {
+    need qemu-img
+    [ -f "$BASE" ] || cmd_fetch
+    cmd_down >/dev/null 2>&1 || true
+    rm -f "$GOLDEN"
+
+    cmd_create --from-base
+    cmd_up
+    VMCTL_WAIT_TIMEOUT=${VMCTL_WAIT_TIMEOUT:-900} cmd_wait
+    cmd_down
+
+    printf 'baking golden image (flattening overlay)\n'
+    qemu-img convert -O qcow2 "$OVERLAY" "$GOLDEN.part"
+    mv "$GOLDEN.part" "$GOLDEN"
+    rm -f "$OVERLAY"
+    printf 'baked %s (%s)\n' "$(basename "$GOLDEN")" "$(du -h "$GOLDEN" | cut -f1)"
+}
+
+cmd_up() {
+    need qemu-system-x86_64
+    foreground=
+    [ "${1:-}" = "-f" ] && foreground=1
+
+    if pid=$(guest_pid); then
+        printf '%s already running (pid %s)\n' "$GUEST" "$pid"
+        return 0
+    fi
+    [ -f "$OVERLAY" ] || cmd_create
+
+    # bootindex is load-bearing: left to the firmware's own ordering, the seed
+    # volume can win, and SeaBIOS's "No bootable device" goes to VGA rather
+    # than the serial log, so the guest looks silently dead.
+    set -- qemu-system-x86_64 \
+        -machine q35,accel=kvm -cpu host -m "$MEM" -smp "$CPUS" \
+        -drive file="$OVERLAY",if=none,id=root,format=qcow2,discard=unmap \
+        -device virtio-blk-pci,drive=root,bootindex=0 \
+        -drive file="$SEED",if=none,id=seed,format=raw,readonly=on \
+        -device virtio-blk-pci,drive=seed,bootindex=1 \
+        -nic user,model=virtio-net-pci,hostfwd=tcp::"$SSH_PORT"-:22 \
+        -rtc base=utc
+
+    if [ -n "$foreground" ]; then
+        printf 'booting %s in foreground (Ctrl-A X to quit)\n' "$GUEST"
+        exec "$@" -nographic
+    fi
+
+    : >"$CONSOLE_LOG"
+    "$@" -display none -serial file:"$CONSOLE_LOG" -pidfile "$PIDFILE" -daemonize
+    printf '%s booting, ssh on port %s (console: vmctl console %s)\n' \
+        "$GUEST" "$SSH_PORT" "$GUEST"
+}
+
+cmd_wait() {
+    timeout=${VMCTL_WAIT_TIMEOUT:-300}
+    printf 'waiting for %s to finish provisioning (timeout %ss)\n' "$GUEST" "$timeout"
+    elapsed=0
+    while [ "$elapsed" -lt "$timeout" ]; do
+        # shellcheck disable=SC2086
+        if ssh $(ssh_opts) -o BatchMode=yes "$GUEST_USER@127.0.0.1" \
+            "${READY_CMD:-test -f /var/db/vmctl-ready}" 2>/dev/null; then
+            printf '  [%3ss] ready\n' "$elapsed"
+            return 0
+        fi
+        guest_pid >/dev/null 2>&1 || die "$GUEST died during boot; see $CONSOLE_LOG"
+        # Echo the console rather than a spinner: a cold first boot spends
+        # minutes inside freebsd-update, and silence there is indistinguishable
+        # from a hang.
+        if [ -f "$CONSOLE_LOG" ]; then
+            last=$(tr -d '\r' <"$CONSOLE_LOG" | grep -v '^[[:space:]]*$' | tail -1)
+            printf '  [%3ss] %.68s\n' "$elapsed" "$last"
+        fi
+        sleep 10
+        elapsed=$((elapsed + 10))
+    done
+    die "timed out after ${timeout}s; see $CONSOLE_LOG"
+}
+
+cmd_ssh() {
+    # shellcheck disable=SC2086
+    exec ssh $(ssh_opts) -t "$GUEST_USER@127.0.0.1" "$@"
+}
+
+cmd_sync() {
+    need rsync
+    src=${1:-}
+    [ -n "$src" ] || die "usage: vmctl sync <guest> <dir> [dest]"
+    [ -d "$src" ] || die "not a directory: $src"
+    src=$(CDPATH= cd -- "$src" && pwd)
+    dest=${2:-$(basename "$src")}
+
+    # Host build trees are the wrong architecture and would poison the guest's
+    # build directory; .git is kept so version stamping still works.
+    # shellcheck disable=SC2086
+    rsync -az --delete --exclude 'build*/' --exclude 'compile_commands.json' \
+        -e "ssh $(ssh_opts)" "$src/" "$GUEST_USER@127.0.0.1:$dest/"
+    printf 'synced %s -> %s:%s\n' "$src" "$GUEST" "$dest"
+}
+
+cmd_clone() {
+    url=${1:-}
+    [ -n "$url" ] || die "usage: vmctl clone <guest> <url> [dest]"
+    dest=${2:-}
+    # shellcheck disable=SC2086
+    ssh $(ssh_opts) "$GUEST_USER@127.0.0.1" "git clone $url $dest"
+}
+
+cmd_console() {
+    [ -f "$CONSOLE_LOG" ] || die "no console log for $GUEST"
+    tail -f "$CONSOLE_LOG"
+}
+
+cmd_status() {
+    if pid=$(guest_pid); then
+        printf '%-12s running (pid %s)\n' "$GUEST" "$pid"
+    else
+        printf '%-12s stopped\n' "$GUEST"
+    fi
+    printf '  ssh      ssh %s %s@127.0.0.1\n' "$(ssh_opts)" "$GUEST_USER"
+    for path in "$BASE" "$GOLDEN" "$OVERLAY" "$SEED"; do
+        if [ -f "$path" ]; then
+            printf '  %-8s %s\n' "$(du -h "$path" | cut -f1)" "$path"
+        else
+            printf '  %-8s %s\n' '-' "$path"
+        fi
+    done
+}
+
+cmd_down() {
+    pid=$(guest_pid) || {
+        printf '%s is not running\n' "$GUEST"
+        rm -f "$PIDFILE"
+        return 0
+    }
+
+    # The unprivileged guest user cannot halt the machine on its own, and a
+    # terminated guest leaves a dirty filesystem behind -- which `bake` would
+    # then freeze into the golden image.
+    # shellcheck disable=SC2086
+    ssh $(ssh_opts) -o BatchMode=yes "$GUEST_USER@127.0.0.1" \
+        'sudo -n shutdown -p now || shutdown -p now' >/dev/null 2>&1 || true
+
+    waited=0
+    while [ "$waited" -lt 30 ]; do
+        kill -0 "$pid" 2>/dev/null || break
+        sleep 1
+        waited=$((waited + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+        printf '%s did not shut down cleanly; terminating\n' "$GUEST"
+        kill "$pid" 2>/dev/null || true
+        sleep 2
+        kill -9 "$pid" 2>/dev/null || true
+    fi
+    rm -f "$PIDFILE"
+    printf '%s stopped\n' "$GUEST"
+}
+
+cmd_destroy() {
+    cmd_down
+    rm -rf "$OVERLAY" "$SEED" "$RUN/$GUEST.seed" "$CONSOLE_LOG"
+    printf 'destroyed %s (base image kept)\n' "$GUEST"
+}
+
+cmd_rebuild() {
+    cmd_destroy
+    cmd_create
+    cmd_up
+    cmd_wait
+}
+
+cmd_purge() {
+    cmd_destroy
+    rm -f "$GOLDEN" "$BASE" "$ARCHIVE" "$IMAGES/$GUEST.CHECKSUM.SHA256"
+    printf 'purged %s (golden, base and download removed)\n' "$GUEST"
+}
+
+[ $# -ge 1 ] || usage
+command=$1
+shift
+
+case $command in
+list)
+    cmd_list
+    ;;
+fetch | bake | create | up | wait | ssh | sync | clone | console | status | down | destroy | rebuild | purge)
+    load_guest "${1:-}"
+    shift
+    "cmd_$command" "$@"
+    ;;
+-h | --help | help)
+    usage
+    ;;
+*)
+    die "unknown command '$command' (vmctl help)"
+    ;;
+esac

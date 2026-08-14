@@ -1,0 +1,33 @@
+#cloud-config
+# NoCloud user-data. @PLACEHOLDERS@ are substituted by vmctl at seed time.
+#
+# FreeBSD guests are provisioned by nuageinit(8), the base-system Lua
+# implementation of cloud-init, not the Python one -- see nuageinit(8) for the
+# supported subset. Two differences bite:
+#   - runcmd entries must be plain strings; the [sh, -c, "..."] exec form of
+#     upstream cloud-init is silently ignored.
+#   - nuageinit creates a passwordless user as *LOCKED*, and FreeBSD's sshd
+#     refuses a locked account even for publickey, so runcmd has to unlock it.
+#     Do not add "locked: true" here: it is nuageinit's spelling of the same
+#     lock, and it makes the guest permanently unreachable.
+# The stricter form here is also valid upstream cloud-config, so this file
+# stays usable if a Linux guest is added later.
+hostname: @HOSTNAME@
+
+# No root entry: FreeBSD ships PermitRootLogin no, and nuageinit does not edit
+# sshd_config, so a root key would be dead weight. Privilege comes from sudo.
+users:
+  - name: build
+    groups: wheel
+    shell: /bin/sh
+    sudo: "ALL=(ALL) NOPASSWD:ALL"
+    ssh_authorized_keys:
+      - "@SSH_KEY@"
+
+packages: [@PACKAGES@]
+
+# Ordered last, so the marker means "the whole seed was applied", not merely
+# "sshd is up" -- package installation is still running when ssh first answers.
+runcmd:
+  - pw unlock build
+  - touch /var/db/vmctl-ready
