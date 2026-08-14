@@ -181,6 +181,18 @@ cmd_create() {
         backing=$BASE
     fi
 
+    # A guest built on the golden image boots already provisioned, so its
+    # seed is never applied again -- editing the templates has no effect
+    # until the golden image is baked afresh. Say so rather than let the
+    # change vanish silently.
+    if [ "$backing" = "$GOLDEN" ]; then
+        for tmpl in "$VMCTL_ROOT"/cloud-init/*.tmpl "$CONF"; do
+            [ "$tmpl" -nt "$GOLDEN" ] || continue
+            printf 'warning: %s changed since bake; run `vmctl bake %s` to apply it\n' \
+                "$(basename "$tmpl")" "$GUEST" >&2
+        done
+    fi
+
     make_seed
     rm -f "$OVERLAY"
     qemu-img create -q -f qcow2 -b "$backing" -F qcow2 "$OVERLAY" "$DISK"

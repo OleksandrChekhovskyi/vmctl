@@ -30,4 +30,16 @@ packages: [@PACKAGES@]
 # "sshd is up" -- package installation is still running when ssh first answers.
 runcmd:
   - pw unlock build
+  # Quieten interactive `vmctl ssh`. The FreeBSD greeting has two independent
+  # sources: login(1) prints the motd unless ~/.hushlogin exists, and the skel
+  # dotfiles run fortune(6) on every shell start. Silencing only the first
+  # still leaves a tip printed above the prompt.
+  #
+  # sed uses -i.bak rather than BSD sed's -i '' so that these stay free of
+  # quoting, which nuageinit's runcmd handling need not preserve.
+  - touch /home/build/.hushlogin
+  - chown build:build /home/build/.hushlogin
+  - sed -i.bak /fortune/d /home/build/.profile
+  - sed -i.bak /fortune/d /home/build/.login
+  - rm -f /home/build/.profile.bak /home/build/.login.bak
   - touch /var/db/vmctl-ready

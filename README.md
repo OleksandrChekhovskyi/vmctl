@@ -48,6 +48,11 @@ for. `rebuild` throws the overlay away and makes a new one — a few seconds bac
 to a clean machine. `purge` drops everything including the download, for
 verifying the whole flow from nothing.
 
+One consequence is worth internalizing: **a guest built on the golden image
+boots already provisioned, so its seed is never applied again.** Editing
+`cloud-init/` or a guest's `PACKAGES` therefore does nothing until you
+`bake` again — `create` warns when it spots this.
+
 ## Getting code into a guest
 
 Two paths, deliberately:
@@ -85,6 +90,10 @@ time:
 - `PermitRootLogin no` is the default and `nuageinit` does not edit
   `sshd_config`, so there is no root login. The `build` user has passwordless
   `sudo`.
+- The login greeting has two independent sources: `login(1)` prints the motd
+  unless `~/.hushlogin` exists, and the skel dotfiles run `fortune(6)` from
+  both `.profile` and `.login`. The seed handles all of them; suppressing only
+  the motd still leaves a tip above every prompt.
 
 Unrelated to cloud-init, one QEMU detail matters: the seed volume must not win
 the firmware's boot order, so both drives carry an explicit `bootindex`.
