@@ -40,7 +40,7 @@ usage: vmctl <command> [guest] [args...]
   purge    <guest>         destroy + delete the base image and download
 
 Bootstrapping is implicit: `up` creates the overlay if missing, and `create`
-fetches the base image if missing. `vmctl up freebsd-14.4` on a clean checkout
+fetches the base image if missing. `vmctl up freebsd-15.2` on a clean checkout
 is enough to get a booted, provisioned guest.
 EOF
     exit 2

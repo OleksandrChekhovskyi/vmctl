@@ -24,9 +24,9 @@ ssh-keygen -t ed25519 -f ~/.ssh/vmctl_ed25519 -N ''
 ## Quick start
 
 ```sh
-./vmctl bake freebsd-14.4      # one-time, slow: provision and keep the result
-./vmctl up freebsd-14.4        # seconds, from the baked image
-./vmctl ssh freebsd-14.4
+./vmctl bake freebsd-15.2      # one-time, slow: provision and keep the result
+./vmctl up freebsd-15.2        # seconds, from the baked image
+./vmctl ssh freebsd-15.2
 ```
 
 `./vmctl` with no arguments lists every command.
@@ -59,8 +59,8 @@ boots already provisioned, so its seed is never applied again.** Editing
 Two paths, deliberately:
 
 ```sh
-./vmctl clone freebsd-14.4 https://github.com/you/project    # pristine
-./vmctl sync  freebsd-14.4 ~/source/project                  # working tree
+./vmctl clone freebsd-15.2 https://github.com/you/project    # pristine
+./vmctl sync  freebsd-15.2 ~/source/project                  # working tree
 ```
 
 `clone` gets committed state only, which is exactly right for checking that
@@ -88,7 +88,7 @@ Both converge on the same golden image, so everything after `bake` — `create`,
 ## Adding a guest
 
 Drop a file in `guests/`. It is plain shell, sourced by `vmctl`; see
-`guests/freebsd-14.4.conf`. Give each guest a unique `SSH_PORT`, and a unique
+`guests/freebsd-15.2.conf`. Give each guest a unique `SSH_PORT`, and a unique
 `HTTP_PORT` too if it autoinstalls.
 
 Pick the guest login with care. `GUEST_USER` must not collide with a system
@@ -128,7 +128,7 @@ serial log does not capture — the guest simply looks dead.
 ## Notes on OpenBSD guests
 
 OpenBSD publishes no cloud image, so the guest is installed from
-`install79.iso` via [`autoinstall(8)`][autoinstall]. The response file answers
+`install80.iso` via [`autoinstall(8)`][autoinstall]. The response file answers
 only what must differ from the defaults; anything it omits takes the
 installer's default answer.
 
